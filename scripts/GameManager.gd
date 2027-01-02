@@ -35,6 +35,9 @@ var stage_sun: DirectionalLight3D
 var world_environment: WorldEnvironment
 var panorama_material: PanoramaSkyMaterial
 var stage_name := "NINOMARU GARDEN"
+var frame_avg := 0.0
+var res_scale := 1.0
+var res_cooldown := 0.0
 const SAVE_PATH := "user://shinobi_kombat_progress.cfg"
 var story_cleared := 0
 var story_chapter := 1
@@ -61,6 +64,20 @@ func _process(dt):
 		zoom += flash * 95
 	cam.position.x = lerpf(cam.position.x, center * 0.23, 1 - exp(-4 * dt))
 	cam.position.z = lerpf(cam.position.z, 1600 - zoom, 1 - exp(-4 * dt))
+	# Dynamic 3D resolution: holds fights at a smooth frame rate on weak GPUs
+	# without changing the art. The 2D interface always renders natively.
+	if running and not safe_view and stage != null:
+		frame_avg = lerpf(frame_avg, dt, 0.06)
+		res_cooldown -= dt
+		if res_cooldown <= 0.0:
+			if frame_avg > 0.024 and res_scale > 0.7:
+				res_scale = maxf(0.7, res_scale - 0.15)
+				get_viewport().scaling_3d_scale = res_scale
+				res_cooldown = 2.0
+			elif frame_avg < 0.015 and res_scale < 1.0:
+				res_scale = minf(1.0, res_scale + 0.15)
+				get_viewport().scaling_3d_scale = res_scale
+				res_cooldown = 2.0
 
 
 ## Appends to the on-screen boot log and to user://boot.log, so a phone that
@@ -142,27 +159,9 @@ func _ready() -> void:
 	add_child(pad)
 	_load_progress()
 	menu()
-	_boot_log("Menu up, loading 3D fighter...")
+	_boot_log("2D menu OK (the 3D arena builds with the first fight)")
 	await _boot_pause(14)
 	_boot_log("GPU: " + RenderingServer.get_video_adapter_name())
-	stage_sun = DirectionalLight3D.new()
-	stage_sun.rotation = Vector3(-0.45, -0.45, 0)
-	add_child(stage_sun)
-	world_environment = WorldEnvironment.new()
-	world_environment.environment = Environment.new()
-	world_environment.environment.background_mode = Environment.BG_SKY
-	world_environment.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	var sky := Sky.new()
-	panorama_material = PanoramaSkyMaterial.new()
-	sky.sky_material = panorama_material
-	world_environment.environment.sky = sky
-	add_child(world_environment)
-	_boot_log("Sky and lighting OK")
-	await _boot_pause(14)
-	stage = preload("res://scenes/Stage_Leaf.tscn").instantiate()
-	add_child(stage)
-	_apply_stage(0)
-	_boot_log("3D stage OK")
 	await _boot_pause(14)
 	_boot_log("STARTUP_COMPLETE")
 	DirAccess.remove_absolute("user://boot.log")
@@ -177,11 +176,14 @@ func _load_progress() -> void:
 	var cfg := ConfigFile.new()
 	if cfg.load(SAVE_PATH) == OK:
 		story_cleared = clampi(int(cfg.get_value("progress", "story_cleared", 0)), 0, Schools.STORY.size())
+		safe_view = bool(cfg.get_value("settings", "safe_view", false))
+		_apply_safe_view()
 
 
 func _save_progress() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("progress", "story_cleared", story_cleared)
+	cfg.set_value("settings", "safe_view", safe_view)
 	cfg.save(SAVE_PATH)
 
 
@@ -230,12 +232,11 @@ func menu():
 			m += "  ·  CH %d" % chapter
 			handler = _story_start.bind(chapter)
 		ui.add_button(m, 90 + i * 225, 494, handler, 210)
-	preview = fighter(965, Color(Schools.DYES[pick]), pick)
-	preview.face = -1
+	preview = null
 	var shot := TextureRect.new()
 	shot.texture = load("res://assets/avatars/" + String(Schools.ALL[pick]).to_lower() + ".png")
-	shot.position = Vector2(1030, 200)
-	shot.size = Vector2(190, 190)
+	shot.position = Vector2(1000, 180)
+	shot.size = Vector2(240, 240)
 	shot.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	shot.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	shot.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -286,7 +287,7 @@ func start(m, stage_number = 1, wins = 0, losses = 0):
 	if mode == "TRIALS":
 		rival = Schools.FOES[level - 1]
 		clock = [65, 60, 55, 50, 45][level - 1]
-	_apply_stage(_stage_for_match())
+	_ensure_stage()
 	a = fighter(390, Color(Schools.DYES[pick]), pick)
 	b = fighter(890, Color(Schools.DYES[rival]), rival)
 	if mode == "TRIALS" and level == 5:
@@ -351,7 +352,7 @@ func advance_wave() -> void:
 	flash = 0.0
 	wait = 0.0
 	running = true
-	_apply_stage(_stage_for_match())
+	_ensure_stage()
 	resume_match()
 
 
@@ -389,7 +390,7 @@ func _story_fight() -> void:
 	var chapter: Dictionary = Schools.STORY[story_chapter - 1]
 	# Three rounds against the boss faction, then the named boss at 150 HP.
 	rival = chapter["boss"]
-	_apply_stage(chapter["stage"])
+	_ensure_stage()
 	a = fighter(390, Color(Schools.DYES[pick]), pick)
 	b = fighter(890, Color(Schools.DYES[rival]), rival)
 	b.face = -1
@@ -482,6 +483,32 @@ func _draw_dialogue() -> void:
 		draw_string(ThemeDB.fallback_font, Vector2(118, 510), String(info[0]), HORIZONTAL_ALIGNMENT_LEFT, -1, 24, Color(String(info[1])))
 	draw_multiline_string(ThemeDB.fallback_font, Vector2(104, 548), String(line[1]), HORIZONTAL_ALIGNMENT_LEFT, 1060, 20, 3, Color.WHITE)
 	draw_string(ThemeDB.fallback_font, Vector2(700, 650), "TAP  /  SPACE  to continue", HORIZONTAL_ALIGNMENT_RIGHT, 480, 14, Color(1, 1, 1, 0.6))
+
+
+## The 3D arena (sky, lighting, stage) is built on the first fight instead
+## of at startup: the menu is pure 2D, so the app opens even on phones whose
+## GPU or driver rejects 3D. Built once and reused for every later fight.
+func _ensure_stage() -> void:
+	var built := stage == null
+	if built:
+		_boot_log("Building 3D arena...")
+		stage_sun = DirectionalLight3D.new()
+		stage_sun.rotation = Vector3(-0.45, -0.45, 0)
+		add_child(stage_sun)
+		world_environment = WorldEnvironment.new()
+		world_environment.environment = Environment.new()
+		world_environment.environment.background_mode = Environment.BG_SKY
+		world_environment.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+		var sky := Sky.new()
+		panorama_material = PanoramaSkyMaterial.new()
+		sky.sky_material = panorama_material
+		world_environment.environment.sky = sky
+		add_child(world_environment)
+		stage = preload("res://scenes/Stage_Leaf.tscn").instantiate()
+		add_child(stage)
+		get_viewport().scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+		get_viewport().scaling_3d_scale = res_scale
+	_apply_stage(_stage_for_match())
 
 
 func resume_match():
@@ -890,6 +917,12 @@ func _draw():
 
 func toggle_view():
 	safe_view = not safe_view
+	_apply_safe_view()
+	_save_progress()
+
+
+## Applies the 2D/3D view state and remembers it between sessions.
+func _apply_safe_view() -> void:
 	get_viewport().disable_3d = safe_view
 	switcher.text = "3D • ARMOR" if safe_view else "USE SAFE 2D"
 	if not safe_view:
